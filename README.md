@@ -2,7 +2,7 @@
 
 **Video Downloader** — программа для Windows, которая скачивает видео по ссылке. Вставляете ссылку, нажимаете «Скачать», и видео сохраняется в MP4 в выбранную папку. Загрузки можно ставить на паузу, качать несколько штук одновременно, а список сохраняется между запусками: незавершённые загрузки можно продолжить после перезапуска. Всё нужное (yt-dlp и FFmpeg) программа скачивает сама при первом запуске.
 
-<img width="904" height="615" alt="image" src="https://github.com/user-attachments/assets/a1011a46-2f7d-46dc-a0b2-7ab02f97130b" />
+<img width="907" height="619" alt="image" src="https://github.com/user-attachments/assets/121d1357-4e81-4956-b631-e443d3a67b44" />
 
 
 Работает поверх [yt-dlp](https://github.com/yt-dlp/yt-dlp) и [FFmpeg](https://ffmpeg.org/), интерфейс написан на [PyQt6](https://pypi.org/project/PyQt6/) в тёмной теме.
