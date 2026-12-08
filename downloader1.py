@@ -12,6 +12,7 @@ import threading
 import subprocess
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import urlparse, urlunparse
 
 import requests
 from PIL import Image
@@ -67,6 +68,7 @@ else:
 THUMBS_DIR = os.path.join(APP_DIR, "thumbnails")
 DB_FILE = os.path.join(APP_DIR, "downloads_db.json")
 SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
+COOKIES_FILE = os.path.join(APP_DIR, "cookies.txt")
 
 STARTUP_MODES = [
     "Не загружать автоматически",
@@ -78,8 +80,41 @@ QUALITIES = ["4K (2160p)", "2K (1440p)", "1080p", "720p", "480p", "360p"]
 DB_WRITE_LOCK = threading.Lock()
 
 
+def is_twitter_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+        return any(
+            domain in host
+            for domain in ("x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com")
+        )
+    except Exception:
+        return False
+
+
+def normalize_video_url(url: str) -> str:
+    """Очищает лишние query-параметры вроде ?a=... у ссылок X/Twitter."""
+    raw = (url or "").strip()
+    if not raw or not is_twitter_url(raw):
+        return raw
+    try:
+        parsed = urlparse(raw)
+        return urlunparse((parsed.scheme or "https", parsed.netloc, parsed.path, "", "", ""))
+    except Exception:
+        return raw
+
+
+def get_cookies_file_path() -> str | None:
+    if os.path.isfile(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0:
+        return COOKIES_FILE
+    return None
+
+
+def norm_path(p: str) -> str:
+    return os.path.normcase(os.path.abspath(p))
+
+
 def create_app_icon() -> QIcon:
-    """Создаёт прежнюю синюю иконку приложения с тёмным окном внутри."""
+    """Создаёт синюю иконку приложения с тёмным окном внутри."""
     size = 64
     pm = QPixmap(size, size)
     pm.fill(Qt.GlobalColor.transparent)
@@ -87,19 +122,16 @@ def create_app_icon() -> QIcon:
     painter = QPainter(pm)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-    # Внешний синий скруглённый блок
     outer_rect = QRect(4, 4, 56, 56)
     outer_path = QPainterPath()
     outer_path.addRoundedRect(outer_rect.x(), outer_rect.y(), outer_rect.width(), outer_rect.height(), 14, 14)
     painter.fillPath(outer_path, QColor("#0095ff"))
 
-    # Правый объёмный блик/грань
     painter.save()
     painter.setClipPath(outer_path)
     painter.fillRect(QRect(38, 0, 26, 64), QColor("#0074d9"))
     painter.restore()
 
-    # Внутренний тёмный квадрат по центру
     inner_rect = QRect(16, 16, 32, 32)
     inner_path = QPainterPath()
     inner_path.addRoundedRect(inner_rect.x(), inner_rect.y(), inner_rect.width(), inner_rect.height(), 7, 7)
@@ -173,7 +205,6 @@ class StyledComboBox(QComboBox):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        # Рисуем символ '>', развёрнутый вниз (v-образный уголок из '>' повернутого на 90° по часовой)
         pen = QPen(QColor("#d4d4d4"), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
         w = 4.5
@@ -214,7 +245,7 @@ def load_saved_settings() -> dict:
         "save_folder": default_downloads,
         "quality": "1080p",
         "limit": 2,
-        "startup_mode": "Продолжить с того момента",
+        "startup_mode": "Не загружать автоматически",
     }
     try:
         if os.path.exists(SETTINGS_FILE):
@@ -352,6 +383,14 @@ def extract_video_id_from_url(url: str) -> str:
     return ""
 
 
+def sanitize_for_match(name: str) -> str:
+    """Нормализует имя файла или заголовок (убирает спецсимволы Windows и лишние пробелы)."""
+    s = (name or "").lower()
+    s = re.sub(r'[\\/:*?"<>|｜：？＊＂＜＞｜]+', " ", s)
+    s = re.sub(r"[\s._\-–—]+", " ", s).strip()
+    return s
+
+
 def kill_process_tree(pid: int):
     """Мгновенно завершает yt-dlp.exe и все его дочерние процессы (включая ffmpeg.exe)."""
     if not pid:
@@ -407,7 +446,7 @@ class DownloadCard(QFrame):
         self.win = main_window
 
         self.item_id = record.get("id") or str(uuid.uuid4())
-        self.url = record["url"]
+        self.url = normalize_video_url(record["url"])
         self.title = record.get("title") or self.url
         self.thumb_path = record.get("thumb_path") or ""
         self.locked_quality = record.get("quality") or "1080p"
@@ -424,9 +463,16 @@ class DownloadCard(QFrame):
         self.stopping_for_exit = False
         self.last_error = ""
         self.recent_lines: list[str] = []
+
         self.known_paths: set[str] = set()
+        for kp in record.get("known_paths") or []:
+            if kp:
+                self.known_paths.add(os.path.abspath(kp))
         if self.file_path:
-            self.known_paths.add(self.file_path)
+            self.known_paths.add(os.path.abspath(self.file_path))
+
+        self.folder_snapshot_before: set[str] = set()
+        self.attempt_mode = "default"  # "default" -> "flexible_format"
 
         self.last_save_ts = 0.0
         self.last_ui_ts = 0.0
@@ -591,16 +637,35 @@ class DownloadCard(QFrame):
         except Exception:
             pass
 
+    def _run_dump_json(self, extra_args: list[str]) -> dict | None:
+        cmd = [
+            get_tool_path("yt-dlp.exe"),
+            "--encoding", "utf-8",
+            "--dump-json",
+            "--no-playlist",
+            "--no-warnings",
+            *extra_args,
+            self.url,
+        ]
+        creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        res = subprocess.run(
+            cmd, capture_output=True, text=True,
+            creationflags=creationflags, encoding="utf-8", errors="ignore", timeout=25
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            first_line = res.stdout.strip().splitlines()[0]
+            return json.loads(first_line)
+        return None
+
     def _fetch_metadata_thread(self):
         try:
-            cmd = [get_tool_path("yt-dlp.exe"), "--dump-json", "--no-playlist", "--no-warnings", self.url]
-            creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-            res = subprocess.run(
-                cmd, capture_output=True, text=True,
-                creationflags=creationflags, encoding="utf-8", errors="ignore", timeout=25
-            )
-            if res.returncode == 0 and not self.is_cancelled:
-                data = json.loads(res.stdout)
+            extra = []
+            cookies_path = get_cookies_file_path()
+            if cookies_path and is_twitter_url(self.url):
+                extra = ["--cookies", cookies_path]
+
+            data = self._run_dump_json(extra)
+            if data and not self.is_cancelled:
                 title = data.get("title") or self.title
                 thumb_url = data.get("thumbnail")
 
@@ -700,6 +765,7 @@ class DownloadCard(QFrame):
             "percent": self.percent,
             "size_mb": self.size_mb,
             "file_path": self.file_path,
+            "known_paths": sorted(self.known_paths),
             "actual_quality_label": self.actual_quality_label,
         }
 
@@ -738,6 +804,7 @@ class DownloadCard(QFrame):
         self.is_paused = False
         self.is_cancelled = False
         self.last_error = ""
+        self.attempt_mode = "default"
         if self.status == "removed_from_disk":
             self.percent = 0.0
         self.status = "queued"
@@ -745,26 +812,73 @@ class DownloadCard(QFrame):
         self.win.persist_all()
         self.win.enqueue_item(self)
 
-    def start_qprocess(self):
-        os.makedirs(self.save_folder, exist_ok=True)
-        out_tmpl = os.path.join(self.save_folder, "%(title)s.%(ext)s")
-        max_h = quality_to_max_height(self.locked_quality)
-        fmt = f"bestvideo[height<={max_h}]+bestaudio/best[height<={max_h}]/best"
-
-        yt_dlp_path = get_tool_path("yt-dlp.exe")
-        ffmpeg_path = get_tool_path("ffmpeg.exe")
+    def _build_ytdlp_args(self, out_tmpl: str, ffmpeg_path: str, max_h: int) -> list[str]:
+        if self.attempt_mode == "flexible_format":
+            fmt = f"best[height<={max_h}]/best"
+        else:
+            fmt = f"bestvideo[height<={max_h}]+bestaudio/best[height<={max_h}]/best"
 
         args = [
+            "--encoding", "utf-8",
             "--ffmpeg-location", ffmpeg_path,
             "-f", fmt,
-            "--merge-output-format", "mp4",
+            "--no-playlist",
             "--continue",
             "--progress",
             "--newline",
             "--no-colors",
-            "-o", out_tmpl,
-            self.url,
+            "--print", "after_move:FINAL_FILEPATH:%(filepath)s",
         ]
+        if self.attempt_mode != "flexible_format":
+            args.extend(["--merge-output-format", "mp4"])
+
+        cookies_path = get_cookies_file_path()
+        if cookies_path and is_twitter_url(self.url):
+            args.extend(["--cookies", cookies_path])
+
+        args.extend(["-o", out_tmpl, self.url])
+        return args
+
+    def _snapshot_save_folder(self) -> set[str]:
+        snap = set()
+        if os.path.isdir(self.save_folder):
+            try:
+                for fn in os.listdir(self.save_folder):
+                    full = os.path.abspath(os.path.join(self.save_folder, fn))
+                    if os.path.isfile(full):
+                        snap.add(norm_path(full))
+            except Exception:
+                pass
+        return snap
+
+    def _record_new_files_from_snapshot(self):
+        if not self.folder_snapshot_before or not os.path.isdir(self.save_folder):
+            return
+        other_claimed = self.win.get_other_cards_paths(self)
+        try:
+            for fn in os.listdir(self.save_folder):
+                full = os.path.abspath(os.path.join(self.save_folder, fn))
+                if not os.path.isfile(full):
+                    continue
+                np = norm_path(full)
+                if np not in self.folder_snapshot_before and np not in other_claimed:
+                    self.known_paths.add(full)
+                    if not full.endswith((".part", ".ytdl", ".temp")) and not re.search(r"\.f\d+\.\w+$", full):
+                        self.file_path = full
+        except Exception:
+            pass
+
+    def start_qprocess(self):
+        self.url = normalize_video_url(self.url)
+        os.makedirs(self.save_folder, exist_ok=True)
+        self.folder_snapshot_before = self._snapshot_save_folder()
+
+        out_tmpl = os.path.join(self.save_folder, "%(title)s.%(ext)s")
+        max_h = quality_to_max_height(self.locked_quality)
+
+        yt_dlp_path = get_tool_path("yt-dlp.exe")
+        ffmpeg_path = get_tool_path("ffmpeg.exe")
+        args = self._build_ytdlp_args(out_tmpl, ffmpeg_path, max_h)
 
         self.recent_lines.clear()
         self.last_error = ""
@@ -772,7 +886,11 @@ class DownloadCard(QFrame):
         self.is_cancelled = False
         self.status = "downloading"
         self._sync_ui_from_state()
-        self.status_label.setText("Подготовка к скачиванию...")
+
+        if self.attempt_mode == "flexible_format":
+            self.status_label.setText("Повтор с гибким выбором потока...")
+        else:
+            self.status_label.setText("Подготовка к скачиванию...")
 
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -781,12 +899,43 @@ class DownloadCard(QFrame):
         self.process = proc
         proc.start(yt_dlp_path, args)
 
+    def _try_next_twitter_fallback(self) -> bool:
+        if not is_twitter_url(self.url):
+            return False
+
+        if self.attempt_mode == "default":
+            err_low = (self.last_error or "").lower()
+            if (
+                "no video could be found in this tweet" in err_low
+                or "requested format is not available" in err_low
+                or "unable to extract" in err_low
+                or not err_low
+            ):
+                self.attempt_mode = "flexible_format"
+                return True
+
+        return False
+
+    def _register_detected_path(self, raw_path: str):
+        p = raw_path.strip().strip('"')
+        if not p:
+            return
+        if not os.path.isabs(p):
+            p = os.path.join(self.save_folder, p)
+        abs_p = os.path.abspath(p)
+        self.file_path = abs_p
+        self.known_paths.add(abs_p)
+
     def _on_proc_output(self):
         if not self.process or self.is_cancelled:
             return
-        raw = bytes(self.process.readAllStandardOutput()).decode("utf-8", errors="ignore")
-        if not raw:
+        raw_bytes = bytes(self.process.readAllStandardOutput())
+        if not raw_bytes:
             return
+        try:
+            raw = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            raw = raw_bytes.decode("cp1251", errors="ignore")
 
         pct_regex = re.compile(r"\[download\]\s+([0-9]+(?:\.[0-9]+)?)%")
         size_regex = re.compile(r"\bof\s+~?([0-9]+(?:\.[0-9]+)?\s*[KMGkmg]?i?B)\b")
@@ -808,11 +957,14 @@ class DownloadCard(QFrame):
             if len(self.recent_lines) > 8:
                 self.recent_lines.pop(0)
 
+            if clean.startswith("FINAL_FILEPATH:"):
+                final_p = clean.split("FINAL_FILEPATH:", 1)[1].strip()
+                self._register_detected_path(final_p)
+                continue
+
             m_dest = dest_regex.search(clean) or merge_dest_regex.search(clean) or already_regex.search(clean)
             if m_dest:
-                detected_path = m_dest.group(1).strip()
-                self.file_path = detected_path
-                self.known_paths.add(detected_path)
+                self._register_detected_path(m_dest.group(1))
 
             if "[info]" in clean or "[download]" in clean:
                 rm = res_regex.search(clean)
@@ -858,6 +1010,7 @@ class DownloadCard(QFrame):
         if proc:
             proc.deleteLater()
 
+        self._record_new_files_from_snapshot()
         self.win.release_download_slot()
 
         if self.is_cancelled:
@@ -876,9 +1029,19 @@ class DownloadCard(QFrame):
         if exit_code == 0:
             self.status = "completed"
             self.percent = 100.0
+            self.attempt_mode = "default"
         else:
             if not self.last_error and self.recent_lines:
                 self.last_error = self.recent_lines[-1]
+
+            if self._try_next_twitter_fallback():
+                self.status = "queued"
+                self._sync_ui_from_state()
+                self.status_label.setText("Повтор попытки для X/Twitter...")
+                self.win.persist_all()
+                self.win.enqueue_item(self)
+                return
+
             self.status = "error"
 
         self._sync_ui_from_state()
@@ -902,37 +1065,46 @@ class DownloadCard(QFrame):
             proc.waitForFinished(800)
             proc.deleteLater()
             self.win.release_download_slot()
+        self._record_new_files_from_snapshot()
 
     def _collect_matching_files(self) -> set[str]:
-        targets = set()
+        """Собирает только файлы текущей карточки, исключая файлы других карточек."""
+        other_claimed = self.win.get_other_cards_paths(self)
+        targets: set[str] = set()
+
+        def add_if_safe(candidate_path: str):
+            if not candidate_path:
+                return
+            abs_c = os.path.abspath(candidate_path)
+            if norm_path(abs_c) in other_claimed:
+                return
+            targets.add(abs_c)
 
         all_recorded = set(self.known_paths)
         if self.file_path:
             all_recorded.add(self.file_path)
 
-        base_prefixes = set()
+        base_prefixes: set[str] = set()
         for p in all_recorded:
             if not p:
                 continue
-            targets.add(p)
-            targets.add(p + ".part")
-            targets.add(p + ".ytdl")
-            no_ext = os.path.splitext(p)[0]
+            abs_p = os.path.abspath(p)
+            add_if_safe(abs_p)
+            add_if_safe(abs_p + ".part")
+            add_if_safe(abs_p + ".ytdl")
+            no_ext = os.path.splitext(abs_p)[0]
             clean_prefix = re.sub(r"\.f\d+$", "", no_ext)
-            base_prefixes.add(os.path.abspath(clean_prefix))
+            base_prefixes.add(norm_path(clean_prefix))
             for ext in (".mp4", ".webm", ".mkv", ".m4a", ".mp3", ".part", ".ytdl", ".temp"):
-                targets.add(clean_prefix + ext)
+                add_if_safe(clean_prefix + ext)
 
-        vid_id = extract_video_id_from_url(self.url)
         folders_to_check = set()
         for f in (self.save_folder, self.win.save_folder, str(Path.home() / "Downloads"), APP_DIR):
             if f and os.path.isdir(f):
                 folders_to_check.add(os.path.abspath(f))
 
-        title_tokens = [
-            tok.lower() for tok in re.findall(r"[\w\u0400-\u04ff]{3,}", self.title or "")
-            if tok.lower() not in ("http", "https", "youtu", "youtube", "shorts", "watch")
-        ]
+        vid_id = extract_video_id_from_url(self.url).lower()
+        clean_title = sanitize_for_match(self.title)
 
         for folder in folders_to_check:
             try:
@@ -940,24 +1112,34 @@ class DownloadCard(QFrame):
                     full = os.path.abspath(os.path.join(folder, fname))
                     if not os.path.isfile(full):
                         continue
-                    low = fname.lower()
+                    np_full = norm_path(full)
+                    if np_full in other_claimed:
+                        continue
+
                     matched = False
 
+                    # 1. Точное совпадение с префиксом записанных путей этой карточки
                     for pref in base_prefixes:
-                        if full.startswith(pref):
+                        if np_full == pref or np_full.startswith(pref + ".") or np_full.startswith(pref + "-"):
                             matched = True
                             break
 
-                    if not matched and vid_id and vid_id.lower() in low:
-                        matched = True
+                    # 2. Запасной точный поиск (для старых записей без file_path)
+                    if not matched and not base_prefixes:
+                        stem = os.path.splitext(fname)[0]
+                        stem_clean = re.sub(r"\.f\d+$", "", stem)
+                        stem_norm = sanitize_for_match(stem_clean)
+                        stem_low = stem.lower()
 
-                    if not matched and title_tokens:
-                        hits = sum(1 for t in title_tokens if t in low)
-                        if hits >= min(2, len(title_tokens)):
+                        if vid_id and len(vid_id) >= 6 and (
+                            f"[{vid_id}]" in stem_low or stem_low.endswith("-" + vid_id)
+                        ):
+                            matched = True
+                        elif clean_title and len(clean_title) >= 5 and stem_norm == clean_title:
                             matched = True
 
                     if matched:
-                        targets.add(full)
+                        add_if_safe(full)
             except Exception:
                 pass
 
@@ -965,7 +1147,7 @@ class DownloadCard(QFrame):
 
     def _remove_files_from_disk(self):
         targets = self._collect_matching_files()
-        for _ in range(4):
+        for _ in range(5):
             still_locked = []
             for p in targets:
                 try:
@@ -1051,6 +1233,19 @@ class MainWindow(QMainWindow):
 
         threading.Thread(target=self._ensure_dependencies_thread, daemon=True).start()
 
+    def get_other_cards_paths(self, current_card: DownloadCard) -> set[str]:
+        """Возвращает нормализованные пути всех файлов, принадлежащих остальным карточкам."""
+        claimed: set[str] = set()
+        for c in self.cards:
+            if c is current_card:
+                continue
+            if c.file_path:
+                claimed.add(norm_path(c.file_path))
+            for kp in c.known_paths:
+                if kp:
+                    claimed.add(norm_path(kp))
+        return claimed
+
     def _apply_dark_theme(self):
         self.setStyleSheet("""
             QMainWindow {
@@ -1112,7 +1307,6 @@ class MainWindow(QMainWindow):
         root_layout.setContentsMargins(15, 15, 15, 12)
         root_layout.setSpacing(10)
 
-        # Верхняя панель
         top_bar = QHBoxLayout()
         top_bar.setSpacing(10)
 
@@ -1172,7 +1366,6 @@ class MainWindow(QMainWindow):
 
         root_layout.addLayout(top_bar)
 
-        # Основная область: панель настроек слева + область видео справа
         body_layout = QHBoxLayout()
         body_layout.setSpacing(0)
 
@@ -1399,7 +1592,7 @@ class MainWindow(QMainWindow):
     def paste_from_clipboard(self):
         txt = QApplication.clipboard().text().strip()
         if txt:
-            self.url_input.setText(txt)
+            self.url_input.setText(normalize_video_url(txt))
         self.url_input.setFocus()
 
     def _ensure_dependencies_thread(self):
@@ -1505,7 +1698,7 @@ class MainWindow(QMainWindow):
     def add_download(self):
         if not self.tools_ready or self.closing:
             return
-        url = self.url_input.text().strip()
+        url = normalize_video_url(self.url_input.text().strip())
         if not url:
             return
         self.url_input.clear()
@@ -1521,6 +1714,7 @@ class MainWindow(QMainWindow):
             "percent": 0.0,
             "size_mb": "",
             "file_path": "",
+            "known_paths": [],
             "actual_quality_label": "",
         }
         card = DownloadCard(record, self, self.list_container)
